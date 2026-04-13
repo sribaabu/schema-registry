@@ -16,7 +16,9 @@
 package io.confluent.connect.protobuf;
 
 import com.google.protobuf.Message;
+import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClientFactory;
+import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
 import io.confluent.kafka.schemaregistry.utils.ExceptionUtils;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.errors.InvalidConfigurationException;
@@ -26,11 +28,18 @@ import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaAndValue;
+import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.errors.DataException;
 import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.storage.Converter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
@@ -48,12 +57,20 @@ import io.confluent.kafka.serializers.protobuf.ProtobufSchemaAndValue;
  */
 public class ProtobufConverter implements Converter {
 
+  private static final Logger log = LoggerFactory.getLogger(ProtobufConverter.class);
+  public static final String BACKUP_MODE_CONFIG = "backup.mode";
+  public static final String BACKUP_WRAPPER_NAME = "io.confluent.connect.backup.Wrapper";
+  private static final byte MAGIC_BYTE = 0x0;
+
   private SchemaRegistryClient schemaRegistry;
   private Serializer serializer;
   private Deserializer deserializer;
 
   private boolean isKey;
   private ProtobufData protobufData;
+  private boolean backupEnvelopeMode;
+  private final Map<Integer, String> rawSchemaCache = new HashMap<>();
+  private final Map<Schema, Schema> wrapperSchemaCache = new HashMap<>();
 
   public ProtobufConverter() {
   }
@@ -66,6 +83,11 @@ public class ProtobufConverter implements Converter {
   @Override
   public void configure(Map<String, ?> configs, boolean isKey) {
     this.isKey = isKey;
+    Object backupMode = configs.get(BACKUP_MODE_CONFIG);
+    this.backupEnvelopeMode = "envelope".equalsIgnoreCase(
+        backupMode != null ? backupMode.toString() : null);
+    log.info("ProtobufConverter backup.mode={}, envelope={}, isKey={}",
+        backupMode, backupEnvelopeMode, isKey);
     ProtobufConverterConfig protobufConverterConfig = new ProtobufConverterConfig(configs);
 
     if (schemaRegistry == null) {
@@ -90,6 +112,11 @@ public class ProtobufConverter implements Converter {
 
   @Override
   public byte[] fromConnectData(String topic, Headers headers, Schema schema, Object value) {
+    if (schema != null
+        && BACKUP_WRAPPER_NAME.equals(schema.name())
+        && value instanceof Struct) {
+      return restoreFromWrapper(topic, headers, schema, (Struct) value);
+    }
     try {
       ProtobufSchemaAndValue schemaAndValue = protobufData.fromConnectData(schema, value);
       Object v = schemaAndValue.getValue();
@@ -131,6 +158,53 @@ public class ProtobufConverter implements Converter {
     }
   }
 
+  private byte[] restoreFromWrapper(
+      String topic, Headers headers, Schema wrapperSchema, Struct wrapper) {
+    try {
+      Object actualData = wrapper.get("data");
+      Schema actualConnectSchema = wrapperSchema.field("data").schema();
+      String rawSchema = wrapper.getString("rawSchema");
+      String subject = wrapper.getString("schemaSubject");
+
+      if (rawSchema != null) {
+        registerBackedUpSchema(rawSchema, subject);
+      }
+
+      ProtobufSchemaAndValue schemaAndValue =
+          protobufData.fromConnectData(actualConnectSchema, actualData);
+      Object v = schemaAndValue.getValue();
+
+      // Re-parse the pristine schema to ensure no connect.*
+      // metadata was injected by fromConnectData
+      ProtobufSchema serializeSchema;
+      if (rawSchema != null) {
+        serializeSchema = new ProtobufSchema(rawSchema);
+      } else {
+        serializeSchema = schemaAndValue.getSchema();
+      }
+
+      if (v instanceof Message) {
+        return serializer.serialize(topic, isKey, headers,
+            (Message) v, serializeSchema);
+      }
+      throw new DataException("Unsupported type during restore: "
+          + (v != null ? v.getClass().getName() : "null"));
+    } catch (Exception e) {
+      throw new DataException(
+          String.format("Failed to restore Protobuf data for topic %s", topic), e);
+    }
+  }
+
+  private void registerBackedUpSchema(String rawSchema, String subject) {
+    try {
+      ProtobufSchema parsed = new ProtobufSchema(rawSchema);
+      schemaRegistry.register(subject, parsed);
+      log.debug("Registered backed-up Protobuf schema: subject={}", subject);
+    } catch (IOException | RestClientException e) {
+      log.warn("Failed to register backed-up schema: subject={}", subject, e);
+    }
+  }
+
   @Override
   public SchemaAndValue toConnectData(String topic, byte[] value) {
     return toConnectData(topic, null, value);
@@ -139,22 +213,25 @@ public class ProtobufConverter implements Converter {
   @Override
   public SchemaAndValue toConnectData(String topic, Headers headers, byte[] value) {
     try {
+      Integer schemaId = backupEnvelopeMode ? extractSchemaId(value) : null;
       ProtobufSchemaAndValue deserialized = deserializer.deserialize(topic, isKey, headers, value);
 
       if (deserialized == null || deserialized.getValue() == null) {
         return SchemaAndValue.NULL;
+      }
+      Object object = deserialized.getValue();
+      SchemaAndValue result;
+      if (object instanceof Message) {
+        result = protobufData.toConnectData(deserialized.getSchema(), (Message) object);
       } else {
-        Object object = deserialized.getValue();
-        if (object instanceof Message) {
-          Message message = (Message) object;
-          return protobufData.toConnectData(deserialized.getSchema(), message);
-        }
         throw new DataException(String.format(
             "Unsupported type %s returned during deserialization of topic %s ",
-            object.getClass().getName(),
-            topic
-        ));
+            object.getClass().getName(), topic));
       }
+      if (backupEnvelopeMode && schemaId != null && result.schema() != null) {
+        result = wrapWithBackupMetadata(result, topic, schemaId);
+      }
+      return result;
     } catch (TimeoutException e) {
       throw new RetriableException(String.format(
           "Failed to deserialize data for topic %s to Protobuf: ",
@@ -178,6 +255,47 @@ public class ProtobufConverter implements Converter {
           String.format("Failed to access Protobuf data from topic %s : %s", topic, e.getMessage())
       );
     }
+  }
+
+  private SchemaAndValue wrapWithBackupMetadata(
+      SchemaAndValue original, String topic, int schemaId) {
+    String rawSchema = fetchRawSchema(schemaId);
+    String subject = topic + (isKey ? "-key" : "-value");
+    Schema wrapperSchema = wrapperSchemaCache.computeIfAbsent(
+        original.schema(), ds -> SchemaBuilder.struct()
+            .name(BACKUP_WRAPPER_NAME)
+            .field("data", ds)
+            .field("schemaId", Schema.INT32_SCHEMA)
+            .field("schemaType", Schema.STRING_SCHEMA)
+            .field("schemaSubject", Schema.STRING_SCHEMA)
+            .field("rawSchema", Schema.OPTIONAL_STRING_SCHEMA)
+            .build());
+    Struct wrapper = new Struct(wrapperSchema);
+    wrapper.put("data", original.value());
+    wrapper.put("schemaId", schemaId);
+    wrapper.put("schemaType", "PROTOBUF");
+    wrapper.put("schemaSubject", subject);
+    wrapper.put("rawSchema", rawSchema);
+    return new SchemaAndValue(wrapperSchema, wrapper);
+  }
+
+  private Integer extractSchemaId(byte[] data) {
+    if (data == null || data.length < 5 || data[0] != MAGIC_BYTE) {
+      return null;
+    }
+    return ByteBuffer.wrap(data, 1, 4).getInt();
+  }
+
+  private String fetchRawSchema(int schemaId) {
+    return rawSchemaCache.computeIfAbsent(schemaId, id -> {
+      try {
+        ParsedSchema parsed = schemaRegistry.getSchemaById(id);
+        return parsed.canonicalString();
+      } catch (IOException | RestClientException e) {
+        log.warn("Failed to fetch raw schema for id={}", id, e);
+        return null;
+      }
+    });
   }
 
   static class Serializer extends AbstractKafkaProtobufSerializer {

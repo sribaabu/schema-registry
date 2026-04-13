@@ -1685,21 +1685,21 @@ paths:
                 items:
                   type: integer
                   format: int32
-                  example: 1
+                  example: "1"
             application/vnd.schemaregistry+json; qs=0.9:
               schema:
                 type: array
                 items:
                   type: integer
                   format: int32
-                  example: 1
+                  example: "1"
             application/json; qs=0.5:
               schema:
                 type: array
                 items:
                   type: integer
                   format: int32
-                  example: 1
+                  example: "1"
         "404":
           description: Not Found. Error code 40401 indicates subject not found.
           content:
@@ -1773,21 +1773,21 @@ paths:
                 items:
                   type: integer
                   format: int32
-                  example: 1
+                  example: "1"
             application/vnd.schemaregistry+json; qs=0.9:
               schema:
                 type: array
                 items:
                   type: integer
                   format: int32
-                  example: 1
+                  example: "1"
             application/json; qs=0.5:
               schema:
                 type: array
                 items:
                   type: integer
                   format: int32
-                  example: 1
+                  example: "1"
         "404":
           description: 'Not Found. Error code 40401 indicates subject not found. '
           content:
@@ -2050,17 +2050,17 @@ paths:
               schema:
                 type: integer
                 format: int32
-                example: 1
+                example: "1"
             application/vnd.schemaregistry+json; qs=0.9:
               schema:
                 type: integer
                 format: int32
-                example: 1
+                example: "1"
             application/json; qs=0.5:
               schema:
                 type: integer
                 format: int32
-                example: 1
+                example: "1"
         "404":
           description: Not Found. Error code 40401 indicates subject not found. Error
             code 40402 indicates version not found.
@@ -2153,21 +2153,21 @@ paths:
                 items:
                   type: integer
                   format: int32
-                  example: 100001
+                  example: "100001"
             application/vnd.schemaregistry+json; qs=0.9:
               schema:
                 type: array
                 items:
                   type: integer
                   format: int32
-                  example: 100001
+                  example: "100001"
             application/json; qs=0.5:
               schema:
                 type: array
                 items:
                   type: integer
                   format: int32
-                  example: 100001
+                  example: "100001"
         "404":
           description: Not Found. Error code 40401 indicates subject not found. Error
             code 40402 indicates version not found.
